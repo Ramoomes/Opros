@@ -1,0 +1,11 @@
+name = "opros"
+main = "src/worker.js"
+compatibility_date = "2026-12-03"
+workers_dev = true
+
+[durable_objects]
+bindings = [{ name = "SESSION", class_name = "PollSession" }]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["PollSession"]
