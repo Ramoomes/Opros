@@ -1,6 +1,6 @@
 // Opros: owner-only native Telegram polls. No group update handlers.
-const B={start:"➕ Новый опрос",add:"👥 Выбрать кандидатов",preview:"👁 Предпросмотр",publish:"🚀 Опубликовать",private:"📥 Создать в ЛС",cancel:"❌ Отменить",clear:"🗑 Очистить кандидатов",skip:"Без описания",topic:"📍 Подчат",back:"Назад",anon:"Анонимность",multi:"Несколько ответов",shuffle:"Перемешивание",hide:"Скрыть результаты",duration:"⏱ Срок голосования"};
-const fresh=()=>({stage:"idle",question:"",description:"",users:[],anonymous:true,multiple:false,shuffle:false,hide:false,seconds:0,thread:null,request:0});
+const B={start:"➕ Новый опрос",add:"👥 Выбрать кандидатов",preview:"👁 Предпросмотр",publish:"🚀 Опубликовать",private:"📥 Создать в ЛС",cancel:"❌ Отменить",clear:"🗑 Очистить кандидатов",skip:"Без описания",topic:"📍 Подчат",back:"Назад",anon:"Анонимность",multi:"Несколько ответов",shuffle:"Перемешивание",hide:"Скрыть результаты",duration:"⏱ Срок голосования",cover:"🖼 Добавить картинку",replaceCover:"🔄 Заменить картинку",removeCover:"🗑 Удалить картинку"};
+const fresh=()=>({stage:"idle",question:"",description:"",cover:null,users:[],anonymous:true,multiple:false,shuffle:false,hide:false,seconds:0,thread:null,request:0});
 const count=s=>Array.from(s).length;
 const cut=(s,n)=>Array.from(s).slice(0,n).join("");
 const row=(...items)=>items.map(text=>({text}));
@@ -17,7 +17,7 @@ function candidate(u){
   return {id:u.user_id,text,photo:photo||null};
 }
 function pollPayload(d,chat,closed=false,thread=null){
-  return {chat_id:chat,question:d.question,description:d.description,options:d.users.map(u=>({text:u.text,...(u.photo?{media:{type:"photo",media:u.photo}}:{})})),type:"regular",is_anonymous:d.anonymous,allows_multiple_answers:d.multiple,shuffle_options:d.shuffle,hide_results_until_closes:d.hide,...(closed?{is_closed:true}:d.seconds?{open_period:d.seconds}:{}),...(thread?{message_thread_id:thread}:{}),disable_notification:true};
+  return {chat_id:chat,question:d.question,description:d.description,...(d.cover?{media:{type:"photo",media:d.cover}}:{}),options:d.users.map(u=>({text:u.text,...(u.photo?{media:{type:"photo",media:u.photo}}:{})})),type:"regular",is_anonymous:d.anonymous,allows_multiple_answers:d.multiple,shuffle_options:d.shuffle,hide_results_until_closes:d.hide,...(closed?{is_closed:true}:d.seconds?{open_period:d.seconds}:{}),...(thread?{message_thread_id:thread}:{}),disable_notification:true};
 }
 class TgError extends Error{constructor(code,description){super(description);this.code=code;}}
 async function telegram(env,method,data){
@@ -32,20 +32,22 @@ async function telegram(env,method,data){
 async function sendPoll(env,payload){
   try{return await telegram(env,"sendPoll",payload);}
   catch(e){
-    if(!(e instanceof TgError)||e.code!==400||!/file|photo|media|image/i.test(e.message)||!payload.options.some(o=>o.media))throw e;
+    if(!(e instanceof TgError)||e.code!==400||!/file|photo|media|image/i.test(e.message)||!(payload.media||payload.options.some(o=>o.media)))throw e;
     const form=new FormData();
+    const attach=async(media,key)=>{
+      const f=await telegram(env,"getFile",{file_id:media.media});
+      if(!f.file_path)throw new Error("Telegram не предоставил файл фотографии");
+      const r=await fetch("https://api.telegram.org/file/bot"+env.BOT_TOKEN+"/"+f.file_path,{signal:AbortSignal.timeout(15000)});
+      if(!r.ok)throw new Error("Не удалось загрузить фотографию");
+      form.append(key,await r.blob(),key+".jpg");
+      return {type:"photo",media:"attach://"+key};
+    };
     const options=[];
     for(const [i,o] of payload.options.entries()){
-      if(!o.media){options.push(o);continue;}
-      const f=await telegram(env,"getFile",{file_id:o.media.media});
-      if(!f.file_path)throw new Error("Telegram не предоставил файл аватарки");
-      const r=await fetch("https://api.telegram.org/file/bot"+env.BOT_TOKEN+"/"+f.file_path,{signal:AbortSignal.timeout(15000)});
-      if(!r.ok)throw new Error("Не удалось загрузить аватарку");
-      const blob=await r.blob(); const key="avatar"+i;
-      form.append(key,blob,"avatar"+i+".jpg");
-      options.push({...o,media:{type:"photo",media:"attach://"+key}});
+      options.push(o.media?{...o,media:await attach(o.media,"avatar"+i)}:o);
     }
-    for(const [key,val] of Object.entries({...payload,options}))form.append(key,typeof val==="object"?JSON.stringify(val):String(val));
+    const media=payload.media?{media:await attach(payload.media,"cover")}:{};
+    for(const [key,val] of Object.entries({...payload,options,...media}))form.append(key,typeof val==="object"?JSON.stringify(val):String(val));
     return await telegram(env,"sendPoll",form);
   }
 }
@@ -53,6 +55,7 @@ function editor(d,env){
   const rows=[];
   if(d.users.length<12)rows.push([{text:B.add,request_users:{request_id:d.request,user_is_bot:false,max_quantity:Math.min(10,12-d.users.length),request_name:true,request_username:true,request_photo:true}}]);
   if(d.users.length)rows.push(row(B.clear));
+  rows.push(d.cover?row(B.replaceCover,B.removeCover):row(B.cover));
   rows.push(row(B.anon,B.multi),row(B.shuffle,B.hide),row(B.duration,B.topic),row(B.preview),row(B.private));
   if(safeId(env.TARGET_CHAT_ID))rows.push(row(B.publish));
   rows.push(row(B.cancel));
@@ -62,7 +65,7 @@ function summary(d,env){
   const on=x=>x?"да":"нет";
   const photos=d.users.filter(u=>u.photo).length;
   const target=safeId(env.TARGET_CHAT_ID)?String(env.TARGET_CHAT_ID):"не настроена; доступно создание в ЛС";
-  return ["🏆 "+d.question,d.description,"Кандидаты: "+d.users.length+"/12 · фото: "+photos+"/"+d.users.length,
+  return ["🏆 "+d.question,d.description,"Общая картинка: "+(d.cover?"добавлена":"нет"),"Кандидаты: "+d.users.length+"/12 · фото: "+photos+"/"+d.users.length,
     ...d.users.map((u,i)=>(i+1)+". "+u.text+(u.photo?"":" (без фото)")),
     "Анонимность: "+on(d.anonymous)+" | Несколько ответов: "+on(d.multiple),
     "Перемешивание: "+on(d.shuffle)+" | Скрытие: "+on(d.hide),
@@ -116,6 +119,12 @@ export class PollSession{
       }else if(d.stage==="description"){
         if(t!==B.skip&&(!t||count(t)>1024)){await say("Введи текст до 1024 символов или пропусти.");}
         else{d.description=t===B.skip?"":t;await edit();}
+      }else if(d.stage==="cover"){
+        if(t===B.back)await edit();
+        else if(m.photo?.length){
+          d.cover=[...m.photo].sort((a,b)=>b.width*b.height-a.width*a.height)[0].file_id;
+          await edit();
+        }else await say("Отправь изображение как обычную фотографию Telegram, не как файл. Или нажми «Назад».",kb([row(B.back,B.cancel)]));
       }else if(d.stage==="duration"){
         if(t===B.back)await edit();
         else if(/^\d+$/.test(t)&&Number(t)<=720){d.seconds=Number(t)*3600;await edit();}
@@ -158,6 +167,8 @@ export class PollSession{
             await edit();
           }
         }else if(t===B.clear){d.users=[];await edit();}
+        else if(t===B.cover||t===B.replaceCover){d.stage="cover";await save();await say("Отправь фотографию для общей картинки опроса.",kb([row(B.back,B.cancel)]));}
+        else if(t===B.removeCover){d.cover=null;await edit();}
         else if(t===B.anon){d.anonymous=!d.anonymous;await edit();}
         else if(t===B.multi){d.multiple=!d.multiple;await edit();}
         else if(t===B.shuffle){d.shuffle=!d.shuffle;await edit();}
@@ -168,7 +179,7 @@ export class PollSession{
           if(!validDraft(d)){await say("Для опроса нужно от 2 до 12 разных кандидатов.");}
           else if(t===B.preview){await sendPoll(env,pollPayload(d,m.chat.id,true));await say("Это закрытый предпросмотр. Рабочий опрос создаётся отдельным действием.",editor(d,env));}
           else if(t===B.publish&&!safeId(env.TARGET_CHAT_ID)){await say("Группа не настроена. Используй создание в ЛС.");}
-          else{d.stage="confirm";d.confirm=t===B.publish?"group":"private";await save();await say((d.confirm==="group"?"Опубликовать в группе "+env.TARGET_CHAT_ID+" / подчат "+(d.thread||"общий")+"?":"Создать действующий опрос в личном чате?")+"\n\n"+d.question+"\nКандидатов: "+d.users.length+"; без фото: "+d.users.filter(x=>!x.photo).length,kb([row("✅ Подтвердить",B.back),row(B.cancel)]));}
+          else{d.stage="confirm";d.confirm=t===B.publish?"group":"private";await save();await say((d.confirm==="group"?"Опубликовать в группе "+env.TARGET_CHAT_ID+" / подчат "+(d.thread||"общий")+"?":"Создать действующий опрос в личном чате?")+"\n\n"+d.question+"\nКандидатов: "+d.users.length+"; без фото: "+d.users.filter(x=>!x.photo).length+"\nОбщая картинка: "+(d.cover?"да":"нет"),kb([row("✅ Подтвердить",B.back),row(B.cancel)]));}
         }else await say("Используй кнопки конструктора.",editor(d,env));
       }
     }catch(e){
