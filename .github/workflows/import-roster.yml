@@ -1,0 +1,28 @@
+name: Import RUABE roster
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: opros-roster-import
+  cancel-in-progress: false
+jobs:
+  import:
+    if: ${{ github.event.repository.private == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install importer dependencies
+        run: python -m pip install -r tools/requirements.txt
+      - name: Import and send to owner
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          OPROS_BOT_TOKEN: ${{ secrets.OPROS_BOT_TOKEN }}
+          RUABE_CHAT_ID: ${{ secrets.RUABE_CHAT_ID }}
+          OPROS_OWNER_ID: ${{ secrets.OPROS_OWNER_ID }}
+        run: python tools/import_roster.py

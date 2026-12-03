@@ -4,6 +4,10 @@ import base64
 import getpass
 import io
 import json
+import os
+import urllib.request
+import urllib.error
+import uuid
 from pathlib import Path
 from PIL import Image
 from telethon import TelegramClient, functions, types
@@ -22,11 +26,46 @@ def thumbnail(data):
                 return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
     return None
 
+def send_to_owner(token, owner_id, data):
+    # Never write the roster to an Actions artifact or print the API URL/response.
+    boundary = uuid.uuid4().hex
+    parts = []
+    for key, value in (("chat_id", owner_id), ("caption", "Список RUABE готов. Перешли этот документ обратно в личный чат Opros для импорта.")):
+        parts.append((f"--{boundary}\r\nContent-Disposition: form-data; name=\"{key}\"\r\n\r\n{value}\r\n").encode("utf-8"))
+    parts.append((f"--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; filename=\"opros-roster.json\"\r\nContent-Type: application/json\r\n\r\n").encode("ascii"))
+    parts.extend((data, f"\r\n--{boundary}--\r\n".encode("ascii")))
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{token}/sendDocument",
+        data=b"".join(parts), method="POST",
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            if not json.load(resp).get("ok"):
+                raise RuntimeError("Telegram rejected delivery.")
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"Telegram delivery failed (HTTP {exc.code}).") from None
+    except Exception:
+        raise RuntimeError("Could not send roster to owner.") from None
+
 async def main():
-    api_id = int(input("Telegram API ID: ").strip())
-    api_hash = getpass.getpass("Telegram API Hash: ").strip()
-    token = getpass.getpass("Opros BotFather token: ").strip()
-    chat_id = input("RUABE chat ID (-100...): ").strip()
+    automated = os.environ.get("GITHUB_ACTIONS") == "true"
+    if automated:
+        keys = ("TG_API_ID", "TG_API_HASH", "OPROS_BOT_TOKEN", "RUABE_CHAT_ID", "OPROS_OWNER_ID")
+        if not all(os.environ.get(k, "").strip() for k in keys):
+            raise RuntimeError("Missing required repository secrets.")
+        api_id = int(os.environ["TG_API_ID"].strip())
+        api_hash = os.environ["TG_API_HASH"].strip()
+        token = os.environ["OPROS_BOT_TOKEN"].strip()
+        chat_id = os.environ["RUABE_CHAT_ID"].strip()
+        owner_id = os.environ["OPROS_OWNER_ID"].strip()
+        if not owner_id.isdecimal():
+            raise RuntimeError("Invalid owner ID.")
+    else:
+        api_id = int(input("Telegram API ID: ").strip())
+        api_hash = getpass.getpass("Telegram API Hash: ").strip()
+        token = getpass.getpass("Opros BotFather token: ").strip()
+        chat_id = input("RUABE chat ID (-100...): ").strip()
     if not chat_id.startswith("-100") or not chat_id[4:].isdigit():
         raise ValueError("A supergroup ID starting with -100 is required.")
     client = TelegramClient(MemorySession(), api_id, api_hash, receive_updates=False, flood_sleep_threshold=30)
@@ -76,10 +115,21 @@ async def main():
         data = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         if not users or len(data) > 1_750_000:
             raise RuntimeError("Empty or oversized roster; not saved.")
-        Path("opros-roster.json").write_bytes(data)
-        print(f"\nSaved {len(users)} members; {missing} without accessible photo. Send opros-roster.json as a document to Opros in your private chat. Delete the local file after import.")
+        if automated:
+            await asyncio.to_thread(send_to_owner, token, owner_id, data)
+            print(f"\nSent {len(users)} members to owner; {missing} without accessible photo. Forward the received document back to Opros.")
+        else:
+            Path("opros-roster.json").write_bytes(data)
+            print(f"\nSaved {len(users)} members; {missing} without accessible photo. Send opros-roster.json as a document to Opros in your private chat. Delete the local file after import.")
     finally:
         await client.disconnect()
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except Exception as exc:
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            # Error class only: exceptions can contain identifiers or credentials.
+            print("Import failed: " + type(exc).__name__)
+            raise SystemExit(1) from None
+        raise
