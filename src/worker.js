@@ -1,4 +1,9 @@
 // Opros: owner-only native Telegram polls. No group update handlers.
+import {miniPage,verifyInitData,normalizeRoster} from "./mini.js";
+const APP_BUTTON="👥 Участники RUABE";
+const APP_URL="https://opros.ordo-bot.workers.dev/mini";
+const json=(data,status=200)=>Response.json(data,{status,headers:{"Cache-Control":"no-store","X-Content-Type-Options":"nosniff"}});
+const rawPhoto=v=>typeof v==="string"&&v.startsWith("data:image/jpeg;base64,");
 const B={start:"➕ Новый опрос",add:"👥 Выбрать кандидатов",preview:"👁 Предпросмотр",publish:"🚀 Опубликовать",private:"📥 Создать в ЛС",cancel:"❌ Отменить",clear:"🗑 Очистить кандидатов",skip:"Без описания",topic:"📍 Подчат",back:"Назад",anon:"Анонимность",multi:"Несколько ответов",shuffle:"Перемешивание",hide:"Скрыть результаты",duration:"⏱ Срок голосования",cover:"🖼 Добавить картинку",replaceCover:"🔄 Заменить картинку",removeCover:"🗑 Удалить картинку"};
 const fresh=()=>({stage:"idle",question:"",description:"",cover:null,users:[],anonymous:true,multiple:false,shuffle:false,hide:false,seconds:0,thread:null,request:0});
 const count=s=>Array.from(s).length;
@@ -30,30 +35,41 @@ async function telegram(env,method,data){
 // First try reusable Telegram file IDs. If a definite media rejection occurs,
 // download only the already shared files and re-upload as multipart; never retry ambiguous sends.
 async function sendPoll(env,payload){
-  try{return await telegram(env,"sendPoll",payload);}
-  catch(e){
-    if(!(e instanceof TgError)||e.code!==400||!/file|photo|media|image/i.test(e.message)||!(payload.media||payload.options.some(o=>o.media)))throw e;
+  const all=[payload.media,...payload.options.map(o=>o.media)].filter(Boolean);
+  const multipart=async(force)=>{
     const form=new FormData();
     const attach=async(media,key)=>{
-      const f=await telegram(env,"getFile",{file_id:media.media});
-      if(!f.file_path)throw new Error("Telegram не предоставил файл фотографии");
-      const r=await fetch("https://api.telegram.org/file/bot"+env.BOT_TOKEN+"/"+f.file_path,{signal:AbortSignal.timeout(15000)});
-      if(!r.ok)throw new Error("Не удалось загрузить фотографию");
-      form.append(key,await r.blob(),key+".jpg");
+      if(!rawPhoto(media.media)&&!force)return media;
+      let blob;
+      if(rawPhoto(media.media)){
+        const bytes=Uint8Array.from(atob(media.media.slice("data:image/jpeg;base64,".length)),c=>c.charCodeAt(0));
+        blob=new Blob([bytes],{type:"image/jpeg"});
+      }else{
+        const f=await telegram(env,"getFile",{file_id:media.media});
+        if(!f.file_path)throw new Error("Telegram не предоставил файл фотографии");
+        const r=await fetch("https://api.telegram.org/file/bot"+env.BOT_TOKEN+"/"+f.file_path,{signal:AbortSignal.timeout(15000)});
+        if(!r.ok)throw new Error("Не удалось загрузить фотографию");
+        blob=await r.blob();
+      }
+      form.append(key,blob,key+".jpg");
       return {type:"photo",media:"attach://"+key};
     };
     const options=[];
-    for(const [i,o] of payload.options.entries()){
-      options.push(o.media?{...o,media:await attach(o.media,"avatar"+i)}:o);
-    }
+    for(const [i,o] of payload.options.entries())options.push(o.media?{...o,media:await attach(o.media,"avatar"+i)}:o);
     const media=payload.media?{media:await attach(payload.media,"cover")}:{};
     for(const [key,val] of Object.entries({...payload,options,...media}))form.append(key,typeof val==="object"?JSON.stringify(val):String(val));
-    return await telegram(env,"sendPoll",form);
+    return telegram(env,"sendPoll",form);
+  };
+  try{return await (all.some(o=>rawPhoto(o.media))?multipart(false):telegram(env,"sendPoll",payload));}
+  catch(e){
+    if(!(e instanceof TgError)||e.code!==400||!/file|photo|media|image/i.test(e.message)||!all.some(o=>!rawPhoto(o.media)))throw e;
+    return multipart(true);
   }
 }
 function editor(d,env){
   const rows=[];
   if(d.users.length<12)rows.push([{text:B.add,request_users:{request_id:d.request,user_is_bot:false,max_quantity:Math.min(10,12-d.users.length),request_name:true,request_username:true,request_photo:true}}]);
+  rows.push(row(APP_BUTTON));
   if(d.users.length)rows.push(row(B.clear));
   rows.push(d.cover?row(B.replaceCover,B.removeCover):row(B.cover));
   rows.push(row(B.anon,B.multi),row(B.shuffle,B.hide),row(B.duration,B.topic),row(B.preview),row(B.private));
@@ -76,6 +92,13 @@ function validDraft(d){return count(d.question)>=1&&count(d.question)<=300&&coun
 export default {
   async fetch(request,env){
     const url=new URL(request.url);
+    if(url.pathname==="/mini"&&request.method==="GET")return new Response(miniPage,{headers:{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store","Referrer-Policy":"no-referrer","X-Content-Type-Options":"nosniff","Content-Security-Policy":"default-src 'none'; script-src https://telegram.org 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'"}});
+    if(url.pathname==="/mini/api"&&request.method==="POST"){
+      if(!env.BOT_TOKEN||!env.OWNER_ID)return json({error:"Бот не настроен"},503);
+      let data;try{const body=await request.text();if(body.length>16000)return json({error:"Слишком большой запрос"},413);data=JSON.parse(body);}catch{return json({error:"Некорректный запрос"},400);}
+      if(!await verifyInitData(data?.initData,env.BOT_TOKEN,env.OWNER_ID))return json({error:"Открой приложение из личного чата бота"},403);
+      return env.SESSION.get(env.SESSION.idFromName(String(env.OWNER_ID))).fetch("https://session/mini",{method:"POST",body:JSON.stringify({action:data.action,ids:data.ids,request:data.request,version:data.version})});
+    }
     if(url.pathname!=="/webhook"||request.method!=="POST")return new Response("Not found",{status:404});
     if(!env.BOT_TOKEN||!env.WEBHOOK_SECRET||!/^\d+$/.test(String(env.OWNER_ID||"")))return new Response("Not configured",{status:503});
     if(request.headers.get("X-Telegram-Bot-Api-Secret-Token")!==env.WEBHOOK_SECRET)return new Response("Forbidden",{status:403});
@@ -89,9 +112,25 @@ export default {
 export class PollSession{
   constructor(ctx,env){this.ctx=ctx;this.env=env;this.tail=Promise.resolve();}
   fetch(req){
-    const job=this.tail.then(()=>this.handle(req));
+    const job=this.tail.then(()=>new URL(req.url).pathname==="/mini"?this.handleMini(req):this.handle(req));
     this.tail=job.catch(()=>{});
     return job;
+  }
+  async handleMini(req){
+    const body=await req.json(),store=this.ctx.storage,env=this.env;
+    const d=await store.get("draft")||fresh(),roster=await store.get("roster");
+    if(d.stage!=="edit")return json({error:"Сначала создай опрос и дойди до выбора кандидатов."},409);
+    if(!roster)return json({error:"Список RUABE ещё не импортирован. Загрузи opros-roster.json в личный чат бота."},409);
+    const map=new Map(roster.users.map(u=>[u.id,u]));
+    const external=d.users.filter(u=>!map.has(u.id));
+    if(body.action==="load")return json({users:roster.users,version:roster.version,request:d.request,selected:d.users.filter(u=>map.has(u.id)).map(u=>u.id),external:external.length,group:roster.title,importedAt:roster.importedAt});
+    if(body.action!=="save"||body.version!==roster.version||body.request!==d.request)return json({error:"Черновик или список изменился. Открой приложение заново."},409);
+    if(!Array.isArray(body.ids)||body.ids.length>12||body.ids.some(id=>!Number.isSafeInteger(id)||!map.has(id))||new Set(body.ids).size!==body.ids.length||body.ids.length+external.length>12)return json({error:"Некорректный выбор кандидатов."},400);
+    const old=new Map(d.users.map(u=>[u.id,u]));
+    d.users=[...external,...body.ids.map(id=>{const u=map.get(id);return {id,text:u.text,photo:u.photo||old.get(id)?.photo||null};})];
+    d.request=randomId();await store.put("draft",d);
+    try{await telegram(env,"sendMessage",{chat_id:Number(env.OWNER_ID),text:summary(d,env),reply_markup:editor(d,env)});}catch{}
+    return json({ok:true,count:d.users.length});
   }
   async handle(req){
     const u=await req.json(),m=u.message,env=this.env,store=this.ctx.storage;
@@ -106,7 +145,21 @@ export class PollSession{
     const edit=async()=>{d.stage="edit";d.request=randomId();delete d.confirm;await save();await say(summary(d,env),editor(d,env));};
     const idle=async(text)=>{d=fresh();await store.delete("draft");await say(text,kb([row(B.start)]));};
     try{
-      if(t===B.start||t==="/start"){
+      if(m.document?.file_name==="opros-roster.json"&&d.stage!=="publishing"){
+        try{
+          if(!m.document.file_size||m.document.file_size>1750000)throw new Error("Размер файла должен быть до 1,75 МБ.");
+          const f=await telegram(env,"getFile",{file_id:m.document.file_id});
+          if(!f.file_path)throw new Error("Файл недоступен.");
+          const r=await fetch("https://api.telegram.org/file/bot"+env.BOT_TOKEN+"/"+f.file_path,{signal:AbortSignal.timeout(15000)});
+          if(!r.ok)throw new Error("Не удалось получить файл.");
+          const raw=await r.text();if(raw.length>1750000)throw new Error("Слишком большой файл.");
+          const roster=normalizeRoster(JSON.parse(raw),env);
+          await store.put("roster",roster);
+          await say("✅ Импортирован список: "+roster.title+"\nУчастников: "+roster.users.length+" · с фото: "+roster.users.filter(x=>x.photo).length+".",d.stage==="edit"?editor(d,env):undefined);
+        }catch(e){await say("⚠️ Импорт не выполнен. "+(e instanceof TgError?"Ошибка Telegram.":cut(String(e.message||"Некорректный файл"),180)));}
+      }else if(t==="Удалить список RUABE"&&d.stage==="idle"){
+        await store.delete("roster");await say("Список и его фотографии удалены.",kb([row(B.start)]));
+      }else if(t===B.start||t==="/start"){
         if(d.stage==="publishing"){await say("Предыдущая отправка могла состояться. Проверь её вручную. Чтобы начать заново, нажми «Отменить».",kb([row(B.cancel)]));return new Response("OK");}
         if(t==="/start"&&d.stage!=="idle"){if(d.stage==="edit"||d.stage==="confirm")await edit();else await say("Есть незавершённый черновик. Продолжи ввод или нажми «Отменить».",kb([row(B.cancel)]));return new Response("OK");}
         d=fresh();d.stage="title";d.thread=Number(env.TARGET_THREAD_ID)||null;await save();await say("Введи название опроса (до 300 символов).",kb([row(B.cancel)]));
@@ -166,6 +219,8 @@ export class PollSession{
             }
             await edit();
           }
+        }else if(t===APP_BUTTON){
+          await say("Выбери участников по фотографиям и именам. Список обновляется отдельным импортом.",{inline_keyboard:[[{text:"Открыть список RUABE",web_app:{url:APP_URL}}]]});
         }else if(t===B.clear){d.users=[];await edit();}
         else if(t===B.cover||t===B.replaceCover){d.stage="cover";await save();await say("Отправь фотографию для общей картинки опроса.",kb([row(B.back,B.cancel)]));}
         else if(t===B.removeCover){d.cover=null;await edit();}

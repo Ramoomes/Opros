@@ -2,3 +2,9 @@ node_modules/
 .wrangler/
 .dev.vars*
 .env*
+
+opros-roster.json
+*.session
+*.session-journal
+__pycache__/
+.venv/
